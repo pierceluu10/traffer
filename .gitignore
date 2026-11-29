@@ -4,8 +4,6 @@ __pycache__/
 .env
 .venv/
 venv/
-model/weights/*.pth
-model/versions/
 data/
 *.egg-info/
 dist/

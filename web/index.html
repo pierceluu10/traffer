@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Traffer</title>
+  <meta name="description" content="A live grid city where traffic signals are run by a fixed timer, an actuated controller, max pressure or a reinforcement-learning policy.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%234a64b0'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+  <link rel="stylesheet" href="style.css">
+  <script type="importmap">
+    { "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js" } }
+  </script>
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <main class="app">
+    <div class="stage" id="stage" role="img" aria-label="Isometric view of the simulated city with live traffic"></div>
+
+    <header class="hud hud-top-left">
+      <h1 class="wordmark">Traffer</h1>
+      <p class="hud-controller" id="controller-label">CONTROLLER: CONNECTING</p>
+      <p class="hud-meta">
+        <span class="connection" id="connection" data-state="connecting">Connecting</span>
+        <span id="seed-label"></span>
+        <span id="time-label"></span>
+      </p>
+      <p class="hud-error" id="error" role="alert" hidden></p>
+    </header>
+
+    <section class="panel controls" aria-label="Simulation controls">
+      <fieldset class="field">
+        <legend>Signal controller</legend>
+        <div class="segmented" id="controllers"></div>
+      </fieldset>
+      <div class="field field-speed">
+        <label for="speed">Speed</label>
+        <input type="range" id="speed" min="0" max="6" step="1" value="3" aria-describedby="speed-value">
+        <output id="speed-value" for="speed">8× real time</output>
+      </div>
+      <button type="button" class="button" id="new-traffic">New traffic</button>
+    </section>
+
+    <section class="hud hud-bottom-right" aria-label="Live metrics" aria-live="off">
+      <p class="headline-metric">avg wait <span id="average-wait">0.0</span>s</p>
+      <dl class="metrics">
+        <div><dt>max wait</dt><dd id="max-wait">0s</dd></div>
+        <div><dt>in city</dt><dd id="in-city">0</dd></div>
+        <div><dt>exited</dt><dd id="exited">0</dd></div>
+        <div><dt>throughput</dt><dd id="throughput">0/h</dd></div>
+      </dl>
+    </section>
+
+    <section class="panel benchmark" id="benchmark" aria-labelledby="benchmark-title" hidden>
+      <h2 id="benchmark-title">Benchmark</h2>
+      <table>
+        <thead>
+          <tr><th scope="col">Controller</th><th scope="col">Avg wait</th><th scope="col">Max wait</th><th scope="col">Veh/h</th></tr>
+        </thead>
+        <tbody id="benchmark-rows"></tbody>
+      </table>
+      <p class="caption" id="benchmark-caption"></p>
+    </section>
+  </main>
+</body>
+</html>

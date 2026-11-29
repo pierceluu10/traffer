@@ -30,6 +30,7 @@ HALT_SPEED = 0.1  # m/s, SUMO's definition of a halting vehicle
 DETECTOR_RANGE = 40.0  # m before the stop line, like an inductive loop detector
 
 LANE_OFFSET = 2.0  # m, cars drive on the right of the road centre line
+STOP_LINE_SETBACK = 5.0  # m from intersection centre to stop line; crossing the box is instantaneous
 NO_LINK = -1
 
 
@@ -56,6 +57,7 @@ class Observation:
 
     in_queue: np.ndarray  # (I, 4) halted cars on each incoming road
     in_approaching: np.ndarray  # (I, 4) moving cars within detector range of each stop line
+    longest_wait: np.ndarray  # (I, 4) longest accumulated wait among halted cars on each incoming road, s
     out_queue: np.ndarray  # (I, 4) halted cars on each outgoing road
     phase: np.ndarray  # (I,) current phase
     yellow: np.ndarray  # (I,) True while switching
@@ -111,7 +113,9 @@ class City:
         positions = np.array([[i % size, i // size] for i in range(count)], dtype=float) * block
 
         # Incoming road of intersection i travelling in direction d has id i * 4 + d.
+        # Roads run stop line to stop line; entry and exit roads extend one block past the edge.
         starts = [positions[i] - DIRECTION_VECTORS[d] * block for i in range(count) for d in range(4)]
+        lengths = [block - STOP_LINE_SETBACK for _ in range(count * 4)]
         directions = [d for _ in range(count) for d in range(4)]
         end_nodes = [i for i in range(count) for _ in range(4)]
 
@@ -126,18 +130,22 @@ class City:
                     self.out_link[i, d] = (neighbour_row * size + neighbour_col) * 4 + d
                 else:
                     self.out_link[i, d] = len(starts)
-                    starts.append(positions[i])
+                    starts.append(positions[i] + DIRECTION_VECTORS[d] * STOP_LINE_SETBACK)
+                    lengths.append(block - STOP_LINE_SETBACK)
                     directions.append(d)
                     end_nodes.append(NO_LINK)
                 # The road entering i from direction d has no upstream intersection.
                 upstream_col, upstream_row = col - dx, row - dy
                 if not (0 <= upstream_col < size and 0 <= upstream_row < size):
                     self.sources.append(i * 4 + d)
+                else:
+                    starts[i * 4 + d] = starts[i * 4 + d] + DIRECTION_VECTORS[d] * STOP_LINE_SETBACK
+                    lengths[i * 4 + d] -= STOP_LINE_SETBACK
 
         self.link_start = np.array(starts)
         self.link_direction = np.array(directions)
         self.link_end_node = np.array(end_nodes)
-        self.link_length = np.full(len(starts), block)
+        self.link_length = np.array(lengths)
         self.sources = np.array(self.sources)
         self.node_positions = positions
 
@@ -321,16 +329,30 @@ class City:
         queue = np.bincount(self.link[halted], minlength=link_count).astype(float)
         near_line = self.link_length[self.link] - self.pos < DETECTOR_RANGE
         approaching = np.bincount(self.link[~halted & near_line], minlength=link_count).astype(float)
+        longest = np.zeros(link_count)
+        np.maximum.at(longest, self.link[halted], self.wait[halted])
         incoming = np.arange(self.intersection_count * 4).reshape(-1, 4)
         exits = self.link_end_node[self.out_link] == NO_LINK
         return Observation(
             in_queue=queue[incoming],
             in_approaching=approaching[incoming],
+            longest_wait=longest[incoming],
             out_queue=np.where(exits, 0.0, queue[self.out_link]),
             phase=self.phase.copy(),
             yellow=self.yellow_left > 0,
             time_in_phase=self.time_in_phase.copy(),
         )
+
+    def incoming_delay(self) -> np.ndarray:
+        """(I,) current delay rate on each intersection's incoming roads: sum of (1 - speed / desired speed)."""
+        delay = np.bincount(self.link, weights=1 - self.vel / DESIRED_SPEED, minlength=len(self.link_start))
+        return delay[: self.intersection_count * 4].reshape(-1, 4).sum(axis=1)
+
+    def waiting_outside(self) -> np.ndarray:
+        """(I, 4) cars queued beyond the city edge for each entry road; zero for internal roads."""
+        counts = np.zeros(self.intersection_count * 4)
+        counts[self.sources] = [len(queue) for queue in self.backlog]
+        return counts.reshape(-1, 4)
 
     def metrics(self) -> dict:
         still_waiting = [self.time - arrival for queue in self.backlog for _, arrival in queue]
@@ -350,6 +372,7 @@ class City:
             "size": self.config.size,
             "block_length": self.config.block_length,
             "lane_offset": LANE_OFFSET,
+            "stop_line_setback": STOP_LINE_SETBACK,
             "intersections": self.node_positions.tolist(),
         }
 
