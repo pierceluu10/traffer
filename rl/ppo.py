@@ -18,8 +18,8 @@ class PPOConfig:
     clip: float = 0.2
     epochs: int = 4
     minibatch_size: int = 1024
-    learning_rate: float = 3e-4
-    entropy_coef: float = 0.01
+    learning_rate: float = 1e-4  # fine-tuning a cloned policy, so smaller steps than from scratch
+    entropy_coef: float = 0.001  # a large bonus would pull the cloned policy back toward coin flips
     value_coef: float = 0.5
     max_grad_norm: float = 0.5
 

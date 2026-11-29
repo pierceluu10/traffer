@@ -5,9 +5,9 @@ import torch
 from rl.evaluate import benchmark, markdown_table
 from rl.policy import FEATURE_COUNT, ActorCritic, features, load_policy, policy_controller, save_policy
 from rl.ppo import PPOConfig, Rollout, compute_gae, ppo_loss, update
-from rl.train import collect_rollout
+from rl.train import collect_rollout, imitate, neighbourhood
 from sim.city import City, CityConfig
-from sim.controllers import fixed_time
+from sim.controllers import actuated, fixed_time
 
 TINY = CityConfig(duration=60.0)
 
@@ -171,3 +171,35 @@ def test_benchmark_reports_each_metric_per_controller():
     assert len(entry["per_seed"]) == 2
     assert entry["mean"] == pytest.approx(np.mean(entry["per_seed"]))
     assert "| fixed_time |" in markdown_table(results)
+
+
+def test_neighbourhood_links_each_intersection_to_adjacent_ones():
+    city = City(TINY, seed=0)
+    matrix = neighbourhood(city)
+    assert (matrix == matrix.T).all()
+    assert (np.diag(matrix) == 1).all()
+    centre, corner, edge = 4, 0, 1
+    assert matrix[centre].sum() == 5
+    assert matrix[corner].sum() == 3
+    assert matrix[edge].sum() == 4
+    assert matrix[corner, 8] == 0
+
+
+def test_teacher_rollout_records_the_teachers_switches():
+    rollout, _ = collect_rollout(ActorCritic(), seed=0, config=TINY, teacher=actuated)
+    city = City(TINY, seed=0)
+    first = actuated(city.observe(), 0.0)
+    assert torch.equal(rollout.actions[0], torch.from_numpy((first != city.phase).astype(np.int64)))
+
+
+def test_imitation_copies_the_teacher():
+    torch.manual_seed(0)
+    config = CityConfig()
+    model = ActorCritic()
+    rollouts = [collect_rollout(model, seed, config, teacher=actuated)[0] for seed in range(5)]
+    decided = torch.cat([rollout.actions[rollout.decisions] for rollout in rollouts])
+    always_majority = max(decided.float().mean().item(), 1 - decided.float().mean().item())
+    agreement = imitate(model, rollouts, PPOConfig(), torch.Generator().manual_seed(0))
+    print(f"imitation agreement {agreement:.2%} vs always-majority {always_majority:.2%}")
+    # It must learn the teacher's state-dependent rule: at most half the errors of copying the most common decision.
+    assert 1 - agreement < (1 - always_majority) / 2
