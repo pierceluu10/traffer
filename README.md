@@ -104,7 +104,7 @@ web/                 Three.js view
 
 ## Tests
 
-Run `pytest`. The tests check:
+Run `pip install -r requirements-dev.txt && pytest`. The tests check:
 - that every controller gets identical traffic
 - that cars never run reds or overlap
 - the signal timing rules
