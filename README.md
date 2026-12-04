@@ -1,115 +1,128 @@
 # Traffer
 
-Reinforcement-learning traffic signal control in a simulated city, with a live isometric 3D view.
+Can a small reinforcement-learning model run a city's traffic lights better than the controllers traffic engineers already use?
 
-A 3×3 grid of signalised intersections runs a compressed day of traffic: a north-south morning peak, a balanced midday and an east-west evening peak. One small PyTorch network, shared by all nine intersections, learns when to switch each light. It is benchmarked against three hand-written controllers on traffic it has never seen.
+Traffer is a 3×3 grid of intersections in a simulated city. Four controllers take turns running the same lights on the same traffic, and you can watch any of them live in the browser:
+
+- a fixed timer
+- a sensor-based rule
+- max pressure, a well-known controller from traffic research
+- a neural network trained with RL
 
 ![Traffer isometric view](docs/screenshot.jpg)
 
 ## Results
 
-Ten held-out traffic seeds (one simulated hour each), never used for training or model selection:
+These are averages over 10 one-hour traffic patterns that the RL model never saw during training:
 
-| Controller | Avg wait (s) | Worst wait (s) | Throughput (veh/h) |
+| Controller | Avg wait (s) | Worst wait (s) | Cars/hour |
 |---|---|---|---|
-| **RL policy** | **17.1 ± 6.4** | **353 ± 254** | **5490 ± 302** |
+| **RL** | **17.1 ± 6.4** | **353 ± 254** | **5490 ± 302** |
 | Actuated | 34.6 ± 11.8 | 501 ± 314 | 5462 ± 287 |
 | Max pressure | 43.8 ± 19.7 | 400 ± 106 | 5381 ± 224 |
 | Fixed time | 59.4 ± 15.7 | 512 ± 143 | 5408 ± 257 |
 
-The learned policy halves the average wait of the best hand-written controller and wins on every one of the ten seeds. What it learned:
-- It runs medium-length greens (median 24.5 s), where actuated holds about 40 s and max-pressure flips every 14.5 s.
-- It holds the fewest cars outside the city: at most 15 on the first test seed, against 32 for actuated.
+RL halves the average wait of the best baseline and wins on all 10 patterns. These results only hold inside this simulator (see [Limitations](#limitations)).
 
-These are gains *inside this simulator*; see Limitations. Max pressure doing worse than actuated here is a real finding, not a bug. With a 3 s yellow and a 10 s minimum green, its frequent switching wastes capacity at this demand level.
+Max pressure finishing behind actuated is not a bug. It switches often, every switch costs a yellow plus a minimum green, and on short blocks that adds up.
 
-## How it works
+## The four controllers
 
-```
-sim/city.py          Grid city, IDM car-following, signals, seeded demand
-sim/controllers.py   Fixed-time, actuated and max-pressure controllers
-rl/policy.py         Shared actor-critic network and observation features
-rl/ppo.py            PPO with GAE, written from scratch
-rl/train.py          Rollouts, closed-loop model selection
-rl/evaluate.py       Benchmark on held-out seeds -> results/benchmark.json
-api/main.py          FastAPI: health, benchmark, WebSocket live simulation
-web/                 Three.js isometric view, no build step
-```
+All four drive the same lights under the same safety rules: a light stays green for at least 10 s and shows yellow for 3 s before turning red. The only difference is how each one decides when to switch.
 
-**Simulator.**
-- **Roads:** each road between intersections has one lane per direction.
-- **Cars:** follow the Intelligent Driver Model (Treiber et al., 2000). They keep a gap that grows with speed and brake harder the faster they close on an obstacle.
-- **Signals:** two phases, north-south and east-west. Every change waits out a 10 s minimum green and then a 3 s yellow; these safety rules apply to all controllers, the learned one included. On yellow, a car that cannot stop comfortably goes through (the dilemma zone).
-- **Fair comparison:** arrival times and routes come from the seed alone, so every controller faces identical demand.
+**Fixed time.** Each direction gets 30 s of green, then the light switches, regardless of traffic. Most older signals still work this way, with timings worked out offline from traffic counts [1].
 
-**Baselines.**
-- **Fixed time:** 30 s per phase at every intersection.
-- **Actuated:** holds the green while cars keep arriving near the stop line, up to 45 s, then serves the waiting side. This is how most real lights work.
-- **Max pressure** (Varaiya, 2013): serves the phase whose approaches hold the most cars minus the cars already queued downstream. It is provably throughput-optimal under its assumptions.
+**Actuated.** Sensors near the stop line tell the light whether cars are still coming. The light stays green while they keep arriving and switches once the gap opens up, with a 45 s cap so the other direction isn't starved. This is how most modern lights at busy intersections work [2].
 
-**Learned controller.**
-- **Network:** one actor-critic network (two 64-unit hidden layers) sees each intersection as 20 numbers: per approach, the queue, the cars approaching, the longest wait and the downstream queue, plus the current phase, a yellow flag and the time in phase. It outputs *keep* or *switch*. All nine intersections share its weights, so the nine of them form a batch dimension.
-- **Reward:** minus the delay on the incoming roads of the intersection *and its neighbours*, plus the cars held outside the city.
-- **Training:**
-  1. **Imitation:** the network first copies the actuated controller (behaviour cloning on 20 episodes; the critic is fitted to that controller's returns).
-  2. **PPO:** fine-tuning for 300 episodes, about 5 minutes on a laptop CPU.
-- **Model selection:** checkpoints are kept by closed-loop performance on validation seeds, not by training loss.
+**Max pressure.** Each light compares the two directions. A direction's "pressure" is the number of cars waiting to go, minus the number already queued on the road they'd drive into. Green goes to the higher pressure: lots of cars waiting, and room for them to move. It comes with a proof that queues stay bounded, and it needs no tuning [3].
 
-## What made training work
+**RL.** A neural network looks at each intersection every 5 s and decides whether to keep the light or switch it. It sees:
+- the queues and approaching cars on each incoming road
+- how long the longest car has waited
+- how full the roads beyond are
+- how long the current phase has run
 
-PPO from a random start never beat "switch at every chance", across reward and loss variants. The fixes that ended up in the final version:
+It learned its strategy by practising in the simulator, in two steps:
+1. It copied the actuated controller.
+2. It improved on that with PPO [4], rewarded for lowering the total delay at its own intersection and its neighbours'.
 
-1. **Separate gradient clipping for actor and critic.** One joint norm let large critic errors shrink the actor's update to nothing (clip fraction stayed at 0).
-2. **Delay, not a count of halted cars, as the reward.** A halted count drops the moment a queue starts moving but rises only once braking cars stop. That rewards switching too often, and the policy collapsed to "always switch".
-3. **Masking actions that cannot change anything.** During minimum green and yellow, a switch request is ignored. Those samples carried no information but still received credit, so they are excluded from the policy loss; the critic still learns from them.
-4. **Keep/switch actions instead of "choose a phase".** Holding the current phase becomes the easy default rather than something the network has to work out.
-5. **Neighbourhood reward.** Near saturation a full road spills its queue onto the upstream road, out of the culprit's own reward. Each intersection is therefore also charged for its neighbours' delay.
-6. **Start from imitation.** One switch's cost shows up minutes later, through other intersections, which is too faint a signal to learn from coin flips. After cloning the actuated controller, PPO had a state-dependent policy and a calibrated critic to improve on. Validation wait went from 33.7 s to 16.3 s.
+The neighbour term gives it a little coordination, which none of the baselines have. One ~11k-parameter network is shared by all 9 intersections, and training takes about 5 minutes on a laptop CPU.
+
+## The simulator
+
+- **Cars:** each car follows the Intelligent Driver Model [5]. It keeps a safe gap to the car ahead and brakes smoothly for queues and red lights.
+- **Roads:** one lane in each direction, no lane changes. At each intersection a car goes straight 60% of the time and turns left or right 20% each.
+- **Traffic:** each hour has a north–south morning rush, a quiet midday and an east–west evening rush.
+- **Fair comparison:** arrivals are generated from a seed, so every controller faces exactly the same cars.
+
+## What it took to train
+
+Plain PPO from scratch kept learning to "switch whenever allowed". Six changes fixed it:
+
+1. **Reward delay, not stopped cars.** A queue counts as "not stopped" the moment it starts moving, which rewarded switching too often.
+2. **Ignore pointless decisions.** During minimum green and yellow a switch request does nothing, so those steps are left out of the policy loss.
+3. **Use keep/switch actions** instead of "choose a phase", which makes holding the light the easy default.
+4. **Clip the actor's and critic's gradients separately.** Large critic gradients were shrinking the actor's updates to nothing.
+5. **Charge each light for its neighbours' delay.** A jammed road spills back onto the previous intersection, outside the culprit's own reward.
+6. **Start from imitation.** The cost of one bad switch shows up minutes later, which is too faint a signal to learn from random play. Copying the actuated controller first gave PPO something sensible to improve, and validation wait dropped from 33.7 s to 16.3 s.
 
 ## Run it
 
 ```bash
 pip install -r requirements.txt
-uvicorn api.main:app --reload       # open http://localhost:8000
+uvicorn api.main:app --reload       # http://localhost:8000
 ```
 
-Or with Docker:
+Or `docker compose up --build`.
 
-```bash
-docker compose up --build           # open http://localhost:8000
-```
-
-Train and benchmark (CPU, a few minutes):
+Retrain and re-benchmark:
 
 ```bash
 python -m rl.train --imitation-episodes 20 --episodes 300
 python -m rl.evaluate
 ```
 
-## API
+## Code
 
-| Endpoint | Description |
+```
+sim/city.py          city, cars, signals, traffic
+sim/controllers.py   fixed time, actuated, max pressure
+rl/policy.py         network and its inputs
+rl/ppo.py            PPO, written from scratch
+rl/train.py          imitation + PPO training
+rl/evaluate.py       benchmark -> results/benchmark.json
+api/main.py          FastAPI + WebSocket that streams the simulation
+web/                 Three.js view
+```
+
+| Endpoint | |
 |---|---|
-| `GET /health` | Status and whether a trained policy is loaded |
-| `GET /api/controllers` | Available controllers and the default |
-| `GET /api/benchmark` | Results from `rl.evaluate`, 404 until it has run |
-| `WS /ws/simulation?controller=&seed=&speed=` | Streams a `layout` message, then a `frame` per 0.5 s simulation step. Send `{"controller"}`, `{"seed"}` or `{"speed"}` to change the run. |
+| `GET /health` | status, and whether the trained model loaded |
+| `GET /api/controllers` | available controllers |
+| `GET /api/benchmark` | benchmark results |
+| `WS /ws/simulation?controller=&seed=&speed=` | live simulation frames |
 
 ## Tests
 
-```bash
-pytest
-```
-
-The tests cover:
-- **Simulator invariants:** identical demand across controllers, cars conserved, no car enters on red, no overlapping cars, stopping and starting at a light, minimum green and yellow timing.
-- **Training pieces:** imitation recovering the teacher's state-dependent rule (not just its most common decision), the neighbourhood matrix.
-- **PPO internals:** GAE against hand-computed values, the clipped objective blocking gradients outside the trust region, masked samples having no effect, and an end-to-end check that PPO solves a contextual bandit.
-- **The API:** WebSocket streaming, switching controllers, and input validation.
+Run `pytest`. The tests check:
+- that every controller gets identical traffic
+- that cars never run reds or overlap
+- the signal timing rules
+- PPO and its advantage estimates against hand-computed values
+- that imitation learns the actuated rule
+- the API
 
 ## Limitations
 
-- Crossing an intersection is instantaneous and conflict-free within a phase; there are no protected or permissive left-turn conflicts.
-- The single-lane roads have no lane changing.
-- The demand profile is synthetic, not fitted to real counts.
-- The policy is trained and tested on a single 3×3 layout and demand pattern; it has not been tested on other grids.
+- Cars cross intersections instantly, and turning cars never conflict with oncoming traffic.
+- Every road has one lane, so there is no lane changing.
+- The traffic is synthetic, not real counts.
+- Training and testing used a single 3×3 layout.
+
+## References
+
+1. F. V. Webster, *Traffic Signal Settings*, Road Research Technical Paper No. 39, HMSO, London, 1958.
+2. P. Koonce et al., *Traffic Signal Timing Manual*, FHWA-HOP-08-024, Federal Highway Administration, 2008.
+3. P. Varaiya, "Max pressure control of a network of signalized intersections," *Transportation Research Part C*, 36:177–195, 2013.
+4. J. Schulman et al., "Proximal Policy Optimization Algorithms," arXiv:1707.06347, 2017.
+5. M. Treiber, A. Hennecke, D. Helbing, "Congested traffic states in empirical observations and microscopic simulations," *Physical Review E*, 62(2):1805, 2000.
