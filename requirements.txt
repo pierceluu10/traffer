@@ -1,4 +1,6 @@
 numpy==2.4.6
 torch==2.15.0
 fastapi==0.165.0
+# shortcut: 1.46 breaks fastapi 0.165's telemetry middleware (get_logger signature); lift when fastapi supports it
+opentelemetry-api==1.45.3
 uvicorn[standard]==0.55.0
