@@ -1,205 +1,128 @@
 # Traffer
 
-Smart city traffic monitoring and MLOps pipeline. A Faster R-CNN object detection model powers a real-time video processing system that detects vehicles and pedestrians, flags congestion and anomalies, and generates traffic analytics reports. The model is served as a FastAPI REST API, containerized with Docker multi-stage builds, deployed on Kubernetes (Minikube), and automated with GitHub Actions CI/CD.
+Can a small reinforcement-learning model run a city's traffic lights better than the controllers traffic engineers already use?
 
+Traffer is a 3×3 grid of intersections in a simulated city. Four controllers take turns running the same lights on the same traffic, and you can watch any of them live in the browser:
 
-## Architecture
+- a fixed timer
+- a sensor-based rule
+- max pressure, a well-known controller from traffic research
+- a neural network trained with RL
 
-```
-+------------+       +-------------------+       +-------+       +------------------+
-| Video      | POST  |   api/main.py     |       |       |       | event_consumer   |
-| Stream     +------>+   FastAPI /detect  +------>+ Redis +------>+ Congestion alerts|
-| Processor  |       |   Faster R-CNN    |       | Queue |       | Anomaly detection|
-+------------+       +-------------------+       +-------+       +--------+---------+
-                              |                                            |
-                     +--------+----------+                        +--------+---------+
-                     |  mlops/           |                        | analytics.py     |
-                     |  metrics.py       |                        | Summary reports  |
-                     |  batch_inference  |                        | traffic/report   |
-                     |  versioning.py    |                        +------------------+
-                     +-------------------+
-```
+![Traffer isometric view](docs/screenshot.jpg)
 
-**Traffic Monitoring** -- The stream processor reads video frames, POSTs each to the detection API, filters for vehicles and pedestrians, and publishes events to a Redis queue. The consumer reads events, writes JSONL logs, and triggers congestion and anomaly alerts in real time. The analytics module generates summary reports from the event log.
+## Results
 
-**Model** -- Faster R-CNN with ResNet-50 FPN backbone. Pretrained on COCO, fine-tuned on Pascal VOC (20 object classes). Model loads once at server startup, runs inference on each request.
+These are averages over 10 one-hour traffic patterns that the RL model never saw during training:
 
-**API** -- Two endpoints. `GET /health` returns status and model version. `POST /detect` accepts an image file, runs inference, returns bounding boxes with labels and confidence scores.
+| Controller | Avg wait (s) | Worst wait (s) | Cars/hour |
+|---|---|---|---|
+| **RL** | **17.1 ± 6.4** | **353 ± 254** | **5490 ± 302** |
+| Actuated | 34.6 ± 11.8 | 501 ± 314 | 5462 ± 287 |
+| Max pressure | 43.8 ± 19.7 | 400 ± 106 | 5381 ± 224 |
+| Fixed time | 59.4 ± 15.7 | 512 ± 143 | 5408 ± 257 |
 
-**MLOps** -- Three standalone modules. `metrics.py` computes IoU, precision, and latency benchmarks. `batch_inference.py` processes image directories and outputs JSON reports. `versioning.py` manages a file-based model registry with registration, rollback, and version listing.
+RL halves the average wait of the best baseline and wins on all 10 patterns. These results only hold inside this simulator (see [Limitations](#limitations)).
 
-**Infrastructure** -- Multi-stage Docker builds for smaller images. Kubernetes Deployment with 2 replicas, health probes, and resource limits. Docker Compose for the full traffic stack (API + Redis + stream processor). GitHub Actions pipeline running tests, building the image, and deploying to Minikube.
+Max pressure finishing behind actuated is not a bug. It switches often, every switch costs a yellow plus a minimum green, and on short blocks that adds up.
 
-## Tech Stack
+## The four controllers
 
-- Python 3.11
-- PyTorch 2.2 / torchvision 0.17
-- FastAPI 0.109
-- Pytest 8.0
-- Docker (multi-stage builds)
-- Kubernetes / Minikube
-- OpenCV 4.9 (real-time webcam detection)
-- Redis (event queue for traffic pipeline)
-- GitHub Actions
+All four drive the same lights under the same safety rules: a light stays green for at least 10 s and shows yellow for 3 s before turning red. The only difference is how each one decides when to switch.
 
-## Docker Image Optimization
+**Fixed time.** Each direction gets 30 s of green, then the light switches, regardless of traffic. Most older signals still work this way, with timings worked out offline from traffic counts [1].
 
-Multi-stage builds produce a significantly smaller production image by isolating build dependencies from the runtime.
+**Actuated.** Sensors near the stop line tell the light whether cars are still coming. The light stays green while they keep arriving and switches once the gap opens up, with a 45 s cap so the other direction isn't starved. This is how most modern lights at busy intersections work [2].
 
-| Build Type   | Virtual Size | Disk Usage |
-|-------------|-------------|------------|
-| Single-stage | 1.35 GB     | 354 MB     |
-| Multi-stage  | 1.05 GB     | 216 MB     |
+**Max pressure.** Each light compares the two directions. A direction's "pressure" is the number of cars waiting to go, minus the number already queued on the road they'd drive into. Green goes to the higher pressure: lots of cars waiting, and room for them to move. It comes with a proof that queues stay bounded, and it needs no tuning [3].
 
-The multi-stage Dockerfile installs dependencies in a builder stage, then copies only the installed packages into a clean `python:3.11-slim` image. The final image contains no pip cache, no build tools, and no test files.
+**RL.** A neural network looks at each intersection every 5 s and decides whether to keep the light or switch it. It sees:
+- the queues and approaching cars on each incoming road
+- how long the longest car has waited
+- how full the roads beyond are
+- how long the current phase has run
 
-## Run Locally
+It learned its strategy by practising in the simulator, in two steps:
+1. It copied the actuated controller.
+2. It improved on that with PPO [4], rewarded for lowering the total delay at its own intersection and its neighbours'.
+
+The neighbour term gives it a little coordination, which none of the baselines have. One ~11k-parameter network is shared by all 9 intersections, and training takes about 5 minutes on a laptop CPU.
+
+## The simulator
+
+- **Cars:** each car follows the Intelligent Driver Model [5]. It keeps a safe gap to the car ahead and brakes smoothly for queues and red lights.
+- **Roads:** one lane in each direction, no lane changes. At each intersection a car goes straight 60% of the time and turns left or right 20% each.
+- **Traffic:** each hour has a north–south morning rush, a quiet midday and an east–west evening rush.
+- **Fair comparison:** arrivals are generated from a seed, so every controller faces exactly the same cars.
+
+## What it took to train
+
+Plain PPO from scratch kept learning to "switch whenever allowed". Six changes fixed it:
+
+1. **Reward delay, not stopped cars.** A queue counts as "not stopped" the moment it starts moving, which rewarded switching too often.
+2. **Ignore pointless decisions.** During minimum green and yellow a switch request does nothing, so those steps are left out of the policy loss.
+3. **Use keep/switch actions** instead of "choose a phase", which makes holding the light the easy default.
+4. **Clip the actor's and critic's gradients separately.** Large critic gradients were shrinking the actor's updates to nothing.
+5. **Charge each light for its neighbours' delay.** A jammed road spills back onto the previous intersection, outside the culprit's own reward.
+6. **Start from imitation.** The cost of one bad switch shows up minutes later, which is too faint a signal to learn from random play. Copying the actuated controller first gave PPO something sensible to improve, and validation wait dropped from 33.7 s to 16.3 s.
+
+## Run it
 
 ```bash
-# Install dependencies
 pip install -r requirements.txt
-
-# Run tests
-pytest tests/ -v
-
-# Run tests with coverage
-pytest tests/ --cov=api --cov=model --cov=mlops --cov-report=term-missing
-
-# Start the API
-uvicorn api.main:app --reload
-
-# Test the endpoint
-curl -X POST "http://localhost:8000/detect" -F "file=@test_image.jpg"
-curl http://localhost:8000/health
+uvicorn api.main:app --reload       # http://localhost:8000
 ```
 
-## Real-Time Webcam Detection
+Or `docker compose up --build`.
+
+Retrain and re-benchmark:
 
 ```bash
-python webcam.py
+python -m rl.train --imitation-episodes 20 --episodes 300
+python -m rl.evaluate
 ```
 
-Opens your webcam and runs Faster R-CNN inference on each frame. Detected objects get bounding boxes with labels and confidence scores drawn in real time. Press `q` to quit.
-
-The first frame takes a few seconds while the model loads. After that, inference runs continuously. Works with any USB or built-in webcam.
-
-## Traffic Monitoring
-
-Real-time video stream processing with congestion detection and anomaly alerts.
-
-The stream processor reads video frames, POSTs each to the `/detect` endpoint, and filters for vehicles and pedestrians. Results are published to a Redis queue. A consumer reads the queue, writes events to JSONL, and triggers alerts when vehicle counts exceed a threshold for consecutive frames or detections appear anomalous (low confidence or oversized bounding boxes). The analytics module generates summary reports from the event log.
-
-```bash
-# Run with Docker Compose (place video files in ./videos/)
-docker compose up
-
-# Run analytics on collected events
-python -m traffic.analytics
-```
-
-## Build and Run with Docker
-
-```bash
-# Build the image
-docker build -t kubera:latest .
-
-# Run the container
-docker run -p 8000:8000 kubera:latest
-
-# Test it
-curl -X POST "http://localhost:8000/detect" -F "file=@test_image.jpg"
-```
-
-## Deploy to Kubernetes (Minikube)
-
-```bash
-# Start Minikube
-minikube start
-
-# Point Docker CLI to Minikube's daemon
-eval $(minikube docker-env)
-
-# Build image inside Minikube
-docker build -t kubera:latest .
-
-# Apply manifests
-kubectl apply -f k8s/deployment.yaml
-kubectl apply -f k8s/service.yaml
-
-# Wait for rollout
-kubectl rollout status deployment/kubera
-
-# Get the service URL
-minikube service kubera-service
-```
-
-The deployment runs 2 replicas with readiness and liveness probes on `/health`. The service exposes port 30080 via NodePort.
-
-## CI/CD Pipeline
-
-GitHub Actions runs on every push and PR to `main`:
-
-1. **Test** -- Install dependencies, run all tests, enforce 95% coverage threshold
-2. **Build** -- Build Docker image tagged with commit SHA (main branch only)
-3. **Deploy** -- Set up Minikube, build image, apply K8s manifests, verify rollout (main branch only)
-
-## Project Structure
+## Code
 
 ```
-kubera/
-├── model/
-│   ├── train.py              # Fine-tuning (Faster R-CNN on Pascal VOC)
-│   ├── detect.py              # Inference module
-│   └── weights/               # Saved model weights (gitignored)
-├── api/
-│   ├── main.py                # FastAPI endpoints
-│   └── schemas.py             # Pydantic response models
-├── mlops/
-│   ├── metrics.py             # IoU, precision, latency benchmarks
-│   ├── batch_inference.py     # Batch processing
-│   └── versioning.py          # Model registry
-├── tests/
-│   ├── test_api.py
-│   ├── test_model.py
-│   ├── test_metrics.py
-│   ├── test_batch.py
-│   ├── test_versioning.py
-│   └── test_traffic.py
-├── traffic/
-│   ├── stream_processor.py    # Video → API → Redis producer
-│   ├── event_consumer.py      # Redis → JSONL consumer + alerts
-│   ├── analytics.py           # Summary report generation
-│   └── Dockerfile             # Lightweight image for traffic services
-├── k8s/
-│   ├── deployment.yaml
-│   ├── service.yaml
-│   └── traffic-deployment.yaml
-├── .github/workflows/
-│   └── ci-cd.yaml
-├── webcam.py                  # Real-time webcam object detection
-├── docker-compose.yaml        # API + Redis + stream processor
-├── Dockerfile
-├── requirements.txt
-└── setup.cfg
+sim/city.py          city, cars, signals, traffic
+sim/controllers.py   fixed time, actuated, max pressure
+rl/policy.py         network and its inputs
+rl/ppo.py            PPO, written from scratch
+rl/train.py          imitation + PPO training
+rl/evaluate.py       benchmark -> results/benchmark.json
+api/main.py          FastAPI + WebSocket that streams the simulation
+web/                 Three.js view
 ```
 
-## Test Coverage
+| Endpoint | |
+|---|---|
+| `GET /health` | status, and whether the trained model loaded |
+| `GET /api/controllers` | available controllers |
+| `GET /api/benchmark` | benchmark results |
+| `WS /ws/simulation?controller=&seed=&speed=` | live simulation frames |
 
-58 tests across 6 test files. Core modules (api, model, mlops) hold 96% coverage with `model/train.py` excluded. Traffic module tests cover all detection logic (congestion, anomaly, filtering, analytics).
+## Tests
 
-```
-Name                          Stmts   Miss  Cover
----------------------------------------------------
-api/main.py                      21      0   100%
-api/schemas.py                   15      0   100%
-mlops/batch_inference.py         27      2    93%
-mlops/metrics.py                 29      0   100%
-mlops/versioning.py              40      0   100%
-model/detect.py                  20      4    80%
-traffic/analytics.py             45     12    73%
-traffic/event_consumer.py        48     26    46%
-traffic/stream_processor.py      73     53    27%
----------------------------------------------------
-```
+Run `pip install -r requirements-dev.txt && pytest`. The tests check:
+- that every controller gets identical traffic
+- that cars never run reds or overlap
+- the signal timing rules
+- PPO and its advantage estimates against hand-computed values
+- that imitation learns the actuated rule
+- the API
 
-Traffic modules have lower coverage because the I/O paths (Redis, HTTP, video capture) are integration-tested via Docker Compose, not unit tests. The pure logic functions (filtering, congestion detection, anomaly detection, report generation) are fully tested.
+## Limitations
+
+- Cars cross intersections instantly, and turning cars never conflict with oncoming traffic.
+- Every road has one lane, so there is no lane changing.
+- The traffic is synthetic, not real counts.
+- Training and testing used a single 3×3 layout.
+
+## References
+
+1. F. V. Webster, *Traffic Signal Settings*, Road Research Technical Paper No. 39, HMSO, London, 1958.
+2. P. Koonce et al., *Traffic Signal Timing Manual*, FHWA-HOP-08-024, Federal Highway Administration, 2008.
+3. P. Varaiya, "Max pressure control of a network of signalized intersections," *Transportation Research Part C*, 36:177–195, 2013.
+4. J. Schulman et al., "Proximal Policy Optimization Algorithms," arXiv:1707.06347, 2017.
+5. M. Treiber, A. Hennecke, D. Helbing, "Congested traffic states in empirical observations and microscopic simulations," *Physical Review E*, 62(2):1805, 2000.
